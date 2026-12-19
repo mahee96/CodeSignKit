@@ -147,12 +147,12 @@ public struct ASN1Helper {
 
     // TLV Parsing
     public static func parseTLV(from data: Data, at offset: Int = 0) -> (tag: UInt8, value: Data, totalLength: Int)? {
-        guard offset < data.count else { return nil }
-        let tag = data[offset]
+        guard offset >= 0, offset < data.count else { return nil }
+        let tag = data[data.startIndex + offset]
         var current = offset + 1
         guard current < data.count else { return nil }
 
-        let firstLen = data[current]
+        let firstLen = data[data.startIndex + current]
         current += 1
 
         let length: Int
@@ -160,17 +160,19 @@ public struct ASN1Helper {
             length = Int(firstLen)
         } else {
             let numBytes = Int(firstLen & 0x7F)
-            guard numBytes > 0, current + numBytes <= data.count else { return nil }
+            guard numBytes > 0, numBytes <= data.count - current else { return nil }
             var len = 0
             for i in 0..<numBytes {
-                len = (len << 8) | Int(data[current + i])
+                guard len <= Int.max >> 8 else { return nil }
+                len = (len << 8) | Int(data[data.startIndex + current + i])
             }
             current += numBytes
             length = len
         }
 
-        guard current + length <= data.count else { return nil }
-        let value = data.subdata(in: current..<current + length)
+        guard length <= data.count - current else { return nil }
+        let start = data.startIndex + current
+        let value = Data(data[start..<start + length])
         let total = current + length - offset
         return (tag, value, total)
     }
@@ -180,7 +182,8 @@ public struct ASN1Helper {
         var offset = 0
         while offset < sequenceContent.count {
             guard let tlv = parseTLV(from: sequenceContent, at: offset) else { break }
-            let raw = sequenceContent.subdata(in: offset..<offset + tlv.totalLength)
+            let start = sequenceContent.startIndex + offset
+            let raw = Data(sequenceContent[start..<start + tlv.totalLength])
             items.append((tlv.tag, tlv.value, raw))
             offset += tlv.totalLength
         }
