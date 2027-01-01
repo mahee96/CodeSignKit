@@ -49,6 +49,9 @@ public final class PKCS12Parser {
         if contentTypeData == ASN1Helper.oidData {
             // Unencrypted AuthenticatedSafe
             authenticatedSafeBytes = contentWrappedTLV.value
+            if pfxChildren.count >= 3 && pfxChildren[2].tag == 0x30 && contentWrappedTLV.tag == 0x04 {
+                try verifyMacData(pfxChildren[2].value, authSafeBytes: authenticatedSafeBytes, password: password)
+            }
         } else if contentTypeData == ASN1Helper.oidEncryptedData {
             // Encrypted AuthenticatedSafe
             authenticatedSafeBytes = try decryptEncryptedContentInfo(contentWrappedTLV.value, password: password)
@@ -381,6 +384,151 @@ public final class PKCS12Parser {
             }
             return dk.prefix(keyLength)
         }
+    }
+
+    private static let oidSHA384 = ASN1Helper.encodeOID("2.16.840.1.101.3.4.2.2")
+    private static let oidSHA512 = ASN1Helper.encodeOID("2.16.840.1.101.3.4.2.3")
+
+    // MacData ::= SEQUENCE { mac DigestInfo, macSalt OCTET STRING, iterations INTEGER DEFAULT 1 }
+    private func verifyMacData(_ macDataValue: Data, authSafeBytes: Data, password: String) throws {
+        let macChildren = ASN1Helper.parseSequenceChildren(from: macDataValue)
+        guard macChildren.count >= 2,
+              macChildren[0].tag == 0x30,
+              macChildren[1].tag == 0x04
+        else {
+            throw CodeSignerError.certificateError("Malformed PKCS#12 MacData")
+        }
+
+        let digestInfoChildren = ASN1Helper.parseSequenceChildren(from: macChildren[0].value)
+        guard digestInfoChildren.count >= 2,
+              digestInfoChildren[0].tag == 0x30,
+              digestInfoChildren[1].tag == 0x04
+        else {
+            throw CodeSignerError.certificateError("Malformed PKCS#12 DigestInfo")
+        }
+
+        let algChildren = ASN1Helper.parseSequenceChildren(from: digestInfoChildren[0].value)
+        guard !algChildren.isEmpty else {
+            throw CodeSignerError.certificateError("Missing MAC digest algorithm")
+        }
+
+        let digestOID = algChildren[0].rawDER
+        let expectedDigest = digestInfoChildren[1].value
+        let macSalt = macChildren[1].value
+
+        let iterations: Int
+        if macChildren.count >= 3 && macChildren[2].tag == 0x02 {
+            guard let parsed = parsePositiveInteger(from: macChildren[2].value),
+                  parsed >= 1, parsed <= 10_000_000
+            else {
+                throw CodeSignerError.certificateError("Invalid PKCS#12 MAC iteration count")
+            }
+            iterations = parsed
+        } else {
+            iterations = 1
+        }
+
+        let valid: Bool
+        switch digestOID {
+        case ASN1Helper.oidSHA1:
+            valid = checkPKCS12MAC(Insecure.SHA1.self, blockSize: 64, digestSize: 20,
+                                   password: password, salt: macSalt, iterations: iterations,
+                                   authSafeBytes: authSafeBytes, expectedDigest: expectedDigest)
+        case ASN1Helper.oidSHA256:
+            valid = checkPKCS12MAC(SHA256.self, blockSize: 64, digestSize: 32,
+                                   password: password, salt: macSalt, iterations: iterations,
+                                   authSafeBytes: authSafeBytes, expectedDigest: expectedDigest)
+        case Self.oidSHA384:
+            valid = checkPKCS12MAC(SHA384.self, blockSize: 128, digestSize: 48,
+                                   password: password, salt: macSalt, iterations: iterations,
+                                   authSafeBytes: authSafeBytes, expectedDigest: expectedDigest)
+        case Self.oidSHA512:
+            valid = checkPKCS12MAC(SHA512.self, blockSize: 128, digestSize: 64,
+                                   password: password, salt: macSalt, iterations: iterations,
+                                   authSafeBytes: authSafeBytes, expectedDigest: expectedDigest)
+        default:
+            return
+        }
+
+        guard valid else {
+            throw CodeSignerError.certificateError("Invalid PKCS#12 password (MAC verification failed)")
+        }
+    }
+
+    private func parsePositiveInteger(from data: Data) -> Int? {
+        guard !data.isEmpty, (data[data.startIndex] & 0x80) == 0 else { return nil }
+        var val = 0
+        for byte in data {
+            guard val <= Int.max >> 8 else { return nil }
+            val = (val << 8) | Int(byte)
+        }
+        return val
+    }
+
+    private func checkPKCS12MAC<H: HashFunction>(
+        _ hash: H.Type,
+        blockSize v: Int,
+        digestSize u: Int,
+        password: String,
+        salt: Data,
+        iterations: Int,
+        authSafeBytes: Data,
+        expectedDigest: Data
+    ) -> Bool {
+        guard expectedDigest.count == u else { return false }
+
+        var utf16Password = Data()
+        utf16Password.reserveCapacity(password.utf16.count * 2 + 2)
+        for unit in password.utf16 {
+            utf16Password.append(UInt8((unit >> 8) & 0xFF))
+            utf16Password.append(UInt8(unit & 0xFF))
+        }
+        utf16Password.append(0x00)
+        utf16Password.append(0x00)
+
+        if verifyHMAC(hash, blockSize: v, passwordBytes: utf16Password, salt: salt,
+                      iterations: iterations, authSafeBytes: authSafeBytes, expectedDigest: expectedDigest) {
+            return true
+        }
+        if password.isEmpty {
+            return verifyHMAC(hash, blockSize: v, passwordBytes: Data(), salt: salt,
+                              iterations: iterations, authSafeBytes: authSafeBytes, expectedDigest: expectedDigest)
+        }
+        return false
+    }
+
+    private func verifyHMAC<H: HashFunction>(
+        _ hash: H.Type,
+        blockSize v: Int,
+        passwordBytes: Data,
+        salt: Data,
+        iterations: Int,
+        authSafeBytes: Data,
+        expectedDigest: Data
+    ) -> Bool {
+        let d = Data(repeating: 0x03, count: v)
+        let sPrime = repeatToMultiple(salt, blockSize: v)
+        let pPrime = repeatToMultiple(passwordBytes, blockSize: v)
+
+        var a = Data(H.hash(data: d + sPrime + pPrime))
+        if iterations > 1 {
+            for _ in 2...iterations {
+                a = Data(H.hash(data: a))
+            }
+        }
+        return HMAC<H>.isValidAuthenticationCode(expectedDigest, authenticating: authSafeBytes, using: SymmetricKey(data: a))
+    }
+
+    private func repeatToMultiple(_ bytes: Data, blockSize v: Int) -> Data {
+        guard !bytes.isEmpty else { return Data() }
+        let targetLen = v * ((bytes.count + v - 1) / v)
+        var out = Data()
+        out.reserveCapacity(targetLen)
+        while out.count < targetLen {
+            let remaining = targetLen - out.count
+            out.append(remaining >= bytes.count ? bytes : bytes.prefix(remaining))
+        }
+        return out
     }
 
     // PKCS#12 KDF (RFC 7292 Appendix B)
